@@ -3,6 +3,7 @@
 #include <dvbsi++/cable_delivery_system_descriptor.h>
 #include <dvbsi++/ca_identifier_descriptor.h>
 #include <dvbsi++/logical_channel_descriptor.h>
+#include <dvbsi++/service_list_descriptor.h>
 
 #include <lib/dvb/db.h>
 #include <lib/dvb/dvb.h>
@@ -42,6 +43,7 @@ void eCableScan::start(int frontendid)
 		return;
 	}
 
+	m_channel->connectStateChange(sigc::mem_fun(*this, &eCableScan::stateChanged), stateChangedConnection);
 	m_channel->getFrontend(fe);
 	m_channel->getDemux(m_demux);
 
@@ -55,11 +57,56 @@ void eCableScan::start(int frontendid)
 	eDVBFrontendParameters parm;
 	parm.setDVBC(cable);
 
-	fe->tune(parm);
-
+	m_SDT = NULL;
 	m_NIT = new eTable<NetworkInformationSection>;
 	CONNECT(m_NIT->tableReady, eCableScan::NITReady);
-	m_NIT->start(m_demux, eDVBNITSpec(networkId));
+
+	/* The NIT reader is started by stateChanged() when the tuner has a lock. */
+	channelState = iDVBChannel::state_idle;
+	if (fe->tune(parm))
+	{
+		m_NIT = NULL;
+		m_channel = NULL;
+		scanCompleted(-1);
+	}
+}
+
+void eCableScan::stateChanged(iDVBChannel *ch)
+{
+	int state;
+	if (ch->getState(state) || channelState == state)
+		return;
+
+	channelState = state;
+	eDebug("[eCableScan] state %d", state);
+
+	if (state == iDVBChannel::state_ok)
+	{
+		if (m_SDT)
+		{
+			/* Only the SDT of the transport stream that the NIT announced for this frequency. */
+			eDVBTableSpec spec = eDVBSDTSpec(tsId);
+			spec.timeout = 5000; /* e2 defaults to 60s */
+			m_SDT->start(m_demux, spec);
+		}
+		else if (m_NIT)
+		{
+			m_NIT->start(m_demux, eDVBNITSpec(networkId));
+		}
+	}
+	else if (state == iDVBChannel::state_failed)
+	{
+		if (m_SDT)
+		{
+			nextChannel();
+		}
+		else if (m_NIT)
+		{
+			m_NIT = NULL;
+			m_channel = NULL;
+			scanCompleted(-1);
+		}
+	}
 }
 
 void eCableScan::NITReady(int error)
@@ -106,7 +153,8 @@ int eCableScan::nextChannel()
 
 	scanProgress(100 - (scanChannels.size() * 90) / totalChannels);
 
-	currentScanChannel = scanChannels.front();
+	currentScanChannel = scanChannels.front().feparm;
+	tsId = scanChannels.front().tsid;
 	scanChannels.pop_front();
 
 	if (m_channel->getFrontend(fe))
@@ -116,22 +164,14 @@ int eCableScan::nextChannel()
 		return -1;
 	}
 
+	m_SDT = new eTable<ServiceDescriptionSection>;
+	CONNECT(m_SDT->tableReady, eCableScan::SDTReady);
+
+	/* The SDT reader is started by stateChanged() when the tuner has a lock. */
+	channelState = iDVBChannel::state_idle;
 	if (fe->tune(*currentScanChannel))
 		return nextChannel();
 
-	m_SDT = new eTable<ServiceDescriptionSection>;
-	CONNECT(m_SDT->tableReady, eCableScan::SDTReady);
-	eDVBTableSpec spec = eDVBSDTSpec();
-	/*
-	 * limit the SDT timeout to 5s (e2 defaults to 60s),
-	 * so we do not have to wait for too long when channels
-	 * from the NIT are not available.
-	 * We should actually implement a channel statechange handler
-	 * (to receive tune failed status) but limiting the SDT reader
-	 * timeout has the same effect, and is a lot simpler
-	 */
-	spec.timeout = 5000;
-	m_SDT->start(m_demux, spec);
 	return 0;
 }
 
@@ -153,11 +193,25 @@ void eCableScan::parseNIT()
 				case CABLE_DELIVERY_SYSTEM_DESCRIPTOR:
 				{
 					CableDeliverySystemDescriptor &d = (CableDeliverySystemDescriptor&)**desc;
-					ePtr<eDVBFrontendParameters> feparm = new eDVBFrontendParameters;
+					TransponderInfo transponder;
+					transponder.tsid = (*tsinfo)->getTransportStreamId();
+					transponder.feparm = new eDVBFrontendParameters;
 					eDVBFrontendParametersCable cable;
 					cable.set(d);
-					feparm->setDVBC(cable);
-					scanChannels.push_back(feparm);
+					transponder.feparm->setDVBC(cable);
+					scanChannels.push_back(transponder);
+					break;
+				}
+				case SERVICE_LIST_DESCRIPTOR:
+				{
+					std::vector<unsigned char> buf((*desc)->getLength() + 2);
+					(*desc)->writeToBuffer(buf.data());
+					ServiceListDescriptor d(buf.data());
+					const ServiceListItemList &services = *d.getServiceList();
+					for (ServiceListItemConstIterator s(services.begin()); s != services.end(); ++s)
+					{
+						serviceIdToTsids[(*s)->getServiceId()].insert((*tsinfo)->getTransportStreamId());
+					}
 					break;
 				}
 				case LOGICAL_CHANNEL_DESCRIPTOR:
@@ -219,6 +273,13 @@ void eCableScan::parseSDT()
 		for (ServiceDescriptionConstIterator s(services.begin()); s != services.end(); ++s)
 		{
 			unsigned short service_id = (*s)->getServiceId();
+			std::map<int, std::set<int> >::const_iterator tsids = serviceIdToTsids.find(service_id);
+			if (tsids != serviceIdToTsids.end() && !tsids->second.count(sdt.getTransportStreamId()))
+			{
+				/* The service lists in the NIT assign this service to another transport stream. */
+				eDebug("[eCableScan] skip SID %04x on TSID %04x", service_id, sdt.getTransportStreamId());
+				continue;
+			}
 			eServiceReferenceDVB ref;
 			ePtr<eDVBService> service = new eDVBService;
 

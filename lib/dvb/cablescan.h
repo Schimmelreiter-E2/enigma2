@@ -4,6 +4,8 @@
 #include <dvbsi++/network_information_section.h>
 #include <dvbsi++/service_description_section.h>
 
+#include <set>
+
 #include <lib/base/object.h>
 #include <lib/dvb/idvb.h>
 #include <lib/dvb/idemux.h>
@@ -23,19 +25,30 @@ class eCableScan: public sigc::trackable, public iObject
 	int initialModulation;
 	std::string providerName, bouquetFilename;
 	int networkId;
+	int tsId;
 	std::map<std::string, int> providerNames;
 
-	std::list<ePtr<eDVBFrontendParameters> > scanChannels;
+	struct TransponderInfo
+	{
+		int tsid;
+		ePtr<eDVBFrontendParameters> feparm;
+	};
+	std::list<TransponderInfo> scanChannels;
 	ePtr<iDVBFrontendParameters> currentScanChannel;
 	int totalChannels;
 
 	std::map<eServiceReferenceDVB, ePtr<eDVBService> > newServices;
 
 	std::map<int, int> serviceIdToChannelId, serviceIdToHDChannelId;
+	std::map<int, std::set<int> > serviceIdToTsids;
 	std::map<int, eServiceReferenceDVB> numberedServiceRefs, numberedRadioServiceRefs;
 
 	ePtr<eTable<NetworkInformationSection> > m_NIT;
 	ePtr<eTable<ServiceDescriptionSection> > m_SDT;
+
+	int channelState;
+	ePtr<eConnection> stateChangedConnection;
+	void stateChanged(iDVBChannel *ch);
 
 	void NITReady(int error);
 	void SDTReady(int error);
